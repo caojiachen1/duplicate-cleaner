@@ -10,6 +10,8 @@ gpui-dark-tools = { path = "crates/gpui-dark-tools" }
 blake3 = "1.8"
 chrono = "0.4"
 walkdir = "2.5"
+rayon = "1.12"
+flume = { version = "0.12", default-features = false, features = ["async"] }
 trash = "5.4.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 

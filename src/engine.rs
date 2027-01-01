@@ -1,3 +1,5 @@
+use flume::Sender;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -7,9 +9,8 @@ use std::os::windows::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering::Relaxed},
-    mpsc::Sender,
 };
 use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
@@ -142,6 +143,8 @@ pub struct Stats {
     pub elapsed: Duration,
     pub bytes: u64,
     pub total_bytes: u64,
+    // Logical work resolved, including candidates excluded by their prefix.
+    pub resolved_bytes: u64,
     pub first_error: Option<String>,
     pub enumerated: bool,
 }
@@ -217,10 +220,13 @@ fn blocked(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & UNSAFE_FLAGS != 0
 }
 fn open(path: &Path, share: u32) -> io::Result<Option<(File, Item)>> {
+    open_for_read(path, share, FILE_FLAG_SEQUENTIAL_SCAN)
+}
+fn open_for_read(path: &Path, share: u32, access_hint: u32) -> io::Result<Option<(File, Item)>> {
     let f = File::options()
         .read(true)
         .share_mode(share)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | access_hint)
         .open(path)?;
     let meta = f.metadata()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -248,8 +254,7 @@ fn digest(
     f: &mut File,
     buf: &mut [u8],
     stop: &AtomicBool,
-    stats: &mut Stats,
-    mut report: impl FnMut(&mut Stats),
+    mut report: impl FnMut(u64),
 ) -> io::Result<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     loop {
@@ -261,10 +266,188 @@ fn digest(
             break;
         }
         hash.update(&buf[..n]);
-        stats.bytes += n as u64;
-        report(stats);
+        report(n as u64);
     }
     Ok(hash.finalize())
+}
+
+const SAMPLE_THRESHOLD: u64 = 1024 * 1024;
+const PREFIX: usize = 16 * 1024;
+
+// Rayon may split a single large bucket across the entire pool, or run many
+// two-file buckets concurrently. Each worker reuses its own read buffer.
+thread_local! {
+    static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1024 * 1024]);
+}
+
+struct Comparison<'a> {
+    stop: &'a AtomicBool,
+    tx: &'a Sender<Event>,
+    start: Instant,
+    progress: Mutex<(Stats, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode<'a> {
+    Prefix,
+    Full,
+    Confirm(&'a Item),
+}
+
+impl Comparison<'_> {
+    fn update(&self, change: impl FnOnce(&mut Stats)) {
+        let mut progress = self.progress.lock().unwrap();
+        let (stats, last) = &mut *progress;
+        change(stats);
+        if last.elapsed() >= Duration::from_millis(95) {
+            *last = Instant::now();
+            stats.elapsed = self.start.elapsed();
+            let _ = self.tx.send(Event::Progress(stats.clone()));
+        }
+    }
+
+    fn read(&self, path: &Path, size: u64, mode: ReadMode<'_>) -> Option<(Item, blake3::Hash)> {
+        if self.stop.load(Relaxed) {
+            return None;
+        }
+        let mut hashed = 0;
+        let mut sampled = 0;
+        let result = BUFFER.with_borrow_mut(|buf| -> io::Result<_> {
+            // Avoid requesting sequential read-ahead for the small prefix probe.
+            let hint = if matches!(mode, ReadMode::Prefix) {
+                FILE_FLAG_RANDOM_ACCESS
+            } else {
+                FILE_FLAG_SEQUENTIAL_SCAN
+            };
+            let Some((mut f, item)) = open_for_read(path, FILE_SHARE_READ, hint)? else {
+                return Ok(None);
+            };
+            if item.size != size {
+                return Err(io::Error::other("文件大小已变化"));
+            }
+            if let ReadMode::Confirm(old) = mode
+                && (item.identity != old.identity || item.modified != old.modified)
+            {
+                return Err(io::Error::other("采样后文件已变化"));
+            }
+            let hash = if matches!(mode, ReadMode::Prefix) {
+                while sampled < PREFIX {
+                    let n = f.read(&mut buf[sampled..PREFIX])?;
+                    if n == 0 {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    sampled += n;
+                }
+                blake3::hash(&buf[..PREFIX])
+            } else {
+                digest(&mut f, buf, self.stop, |n| {
+                    hashed += n;
+                    if size > SAMPLE_THRESHOLD {
+                        self.update(|s| {
+                            s.bytes += n;
+                            s.resolved_bytes += n;
+                        });
+                    }
+                })?
+            };
+            if !matches!(mode, ReadMode::Prefix) && hashed != size {
+                return Err(io::Error::other("未能读取完整文件"));
+            }
+            Ok(Some((item, hash)))
+        });
+        self.update(|s| {
+            // Batch small file accounting into one lock acquisition per file.
+            s.bytes += sampled as u64;
+            if size <= SAMPLE_THRESHOLD {
+                s.bytes += hashed;
+                s.resolved_bytes += hashed;
+            }
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            if !matches!(mode, ReadMode::Prefix) || !matches!(result, Ok(Some(_))) {
+                s.checked += 1;
+                s.resolved_bytes += size.saturating_sub(hashed);
+            }
+            match &result {
+                Ok(None) => s.skipped += 1,
+                Err(e) if s.skip_busy(e, path) => (),
+                Err(e) => s.failed(format!("{}  {e}", path.display())),
+                _ => (),
+            }
+        });
+        result.ok().flatten()
+    }
+
+    fn compare(&self, size: u64, paths: Vec<PathBuf>) {
+        let sample = size >= SAMPLE_THRESHOLD;
+        let mode = if sample {
+            ReadMode::Prefix
+        } else {
+            ReadMode::Full
+        };
+        let matches: Vec<_> = paths
+            .into_par_iter()
+            .filter_map(|path| self.read(&path, size, mode))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (item, hash) in matches {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            if !seen.insert(item.identity) {
+                self.update(|s| {
+                    s.skipped += 1;
+                    if sample {
+                        s.checked += 1;
+                        s.resolved_bytes += size;
+                    }
+                });
+                continue;
+            }
+            groups.entry(hash).or_default().push(item);
+        }
+        if sample {
+            // A prefix can rule a file out, but only a full digest can produce a group.
+            let mut pending = Vec::new();
+            for (_, items) in groups.drain() {
+                if self.stop.load(Relaxed) {
+                    return;
+                }
+                if items.len() == 1 {
+                    self.update(|s| {
+                        s.checked += 1;
+                        s.resolved_bytes += size;
+                    });
+                } else {
+                    pending.extend(items);
+                }
+            }
+            let confirmed: Vec<_> = pending
+                .into_par_iter()
+                .filter_map(|item| self.read(&item.path, size, ReadMode::Confirm(&item)))
+                .collect();
+            for (item, hash) in confirmed {
+                if self.stop.load(Relaxed) {
+                    return;
+                }
+                groups.entry(hash).or_default().push(item);
+            }
+        }
+        for (digest, mut files) in groups {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            if files.len() >= 2 {
+                files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                if self.tx.send(Event::Found(Group { files, digest })).is_err() {
+                    self.stop.store(true, Relaxed);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Event>) {
@@ -278,7 +461,7 @@ pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Even
             let _ = tx.send(Event::Progress(s.clone()));
         }
     };
-    let mut buckets = BTreeMap::<u64, Vec<PathBuf>>::new();
+    let mut buckets = BTreeMap::<(u64, Option<String>), Vec<PathBuf>>::new();
     let mut visited = HashSet::new();
     'roots: for root in roots {
         if stop.load(Relaxed) {
@@ -305,7 +488,8 @@ pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Even
                 }
             };
             let path = entry.path();
-            if entry.file_type().is_file() && options.kind.matches(path) && sqlite_sidecar(path) {
+            let eligible = entry.file_type().is_file() && options.kind.matches(path);
+            if eligible && sqlite_sidecar(path) {
                 stats.skipped += 1;
                 stats.sidecars += 1;
                 continue;
@@ -345,85 +529,57 @@ pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Even
                 }
                 continue;
             }
-            if !meta.is_file() || meta.len() < options.min || !options.kind.matches(path) {
+            if !eligible || meta.len() < options.min {
                 continue;
             }
             stats.seen += 1;
+            let name = options
+                .same_name
+                .then(|| entry.file_name().to_string_lossy().to_lowercase());
             buckets
-                .entry(meta.len())
+                .entry((meta.len(), name))
                 .or_default()
                 .push(entry.into_path());
         }
     }
-    stats.total = buckets.values().filter(|v| v.len() > 1).map(Vec::len).sum();
-    stats.total_bytes = buckets
-        .iter()
-        .filter(|(_, v)| v.len() > 1)
-        .map(|(size, v)| size.saturating_mul(v.len() as u64))
-        .fold(0, u64::saturating_add);
-    stats.enumerated = true;
-    let mut buf = vec![0u8; 1024 * 1024];
-    'sizes: for (size, paths) in buckets.into_iter().rev() {
+    drop(visited);
+    let mut jobs = Vec::new();
+    for ((size, _), paths) in buckets.into_iter().rev() {
         if stop.load(Relaxed) {
             break;
         }
-        if paths.len() < 2 {
-            continue;
+        if paths.len() > 1 {
+            stats.total += paths.len();
+            stats.total_bytes = stats
+                .total_bytes
+                .saturating_add(size.saturating_mul(paths.len() as u64));
+            jobs.push((size, paths));
         }
-        let mut groups = HashMap::new();
-        let mut seen = HashSet::new();
-        for path in paths {
-            if stop.load(Relaxed) {
-                break 'sizes;
-            }
-            report(&mut stats);
-            let result = (|| -> io::Result<_> {
-                let Some((mut f, item)) = open(&path, FILE_SHARE_READ)? else {
-                    return Ok(None);
+    }
+    stats.enumerated = true;
+    if !jobs.is_empty() && !stop.load(Relaxed) {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(12)
+            .min(stats.total);
+        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+            Ok(pool) => {
+                let comparison = Comparison {
+                    stop: &stop,
+                    tx: &tx,
+                    start,
+                    progress: Mutex::new((stats, last)),
                 };
-                if item.size != size {
-                    return Err(io::Error::other("文件大小已变化"));
-                }
-                if !seen.insert(item.identity) {
-                    return Ok(None);
-                }
-                let hash = digest(&mut f, &mut buf, &stop, &mut stats, &mut report)?;
-                Ok(Some((item, hash)))
-            })();
-            if stop.load(Relaxed) {
-                break 'sizes;
+                pool.install(|| {
+                    jobs.into_par_iter().for_each(|(size, paths)| {
+                        if !stop.load(Relaxed) {
+                            comparison.compare(size, paths);
+                        }
+                    })
+                });
+                stats = comparison.progress.into_inner().unwrap().0;
             }
-            stats.checked += 1;
-            match result {
-                Ok(Some((item, hash))) => {
-                    let name = options.same_name.then(|| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_lowercase()
-                    });
-                    groups
-                        .entry((hash, name))
-                        .or_insert_with(Vec::new)
-                        .push(item);
-                }
-                Ok(None) => stats.skipped += 1,
-                Err(_) if stop.load(Relaxed) => break 'sizes,
-                Err(e) if stats.skip_busy(&e, &path) => {}
-                Err(e) => stats.failed(format!("{}  {e}", path.display())),
-            }
-        }
-        for ((digest, _), mut files) in groups {
-            if stop.load(Relaxed) {
-                break 'sizes;
-            }
-            if files.len() < 2 {
-                continue;
-            }
-            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            if tx.send(Event::Found(Group { files, digest })).is_err() {
-                return;
-            }
+            Err(e) => stats.failed(format!("无法创建扫描线程  {e}")),
         }
     }
     stats.elapsed = start.elapsed();
@@ -439,13 +595,7 @@ fn verify(old: &Item, expected: blake3::Hash, buf: &mut [u8]) -> io::Result<File
     if now.identity != old.identity
         || now.size != old.size
         || now.modified != old.modified
-        || digest(
-            &mut file,
-            buf,
-            &AtomicBool::new(false),
-            &mut Stats::default(),
-            |_| {},
-        )? != expected
+        || digest(&mut file, buf, &AtomicBool::new(false), |_| {})? != expected
     {
         return Err(io::Error::other("扫描后文件已变化"));
     }
@@ -507,7 +657,7 @@ pub fn recycle(groups: Vec<Group>, tx: Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
+    use flume::unbounded as channel;
     fn run(paths: Vec<PathBuf>, opts: Options) -> (Vec<Group>, Stats) {
         let (tx, rx) = channel();
         scan(paths, opts, Cancel::default(), tx);
@@ -521,6 +671,8 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+        assert_eq!(stats.checked, stats.total);
+        assert_eq!(stats.resolved_bytes, stats.total_bytes);
         (groups, stats)
     }
     fn fixture() -> tempfile::TempDir {
@@ -576,6 +728,125 @@ mod tests {
             .0
             .is_empty()
         );
+    }
+    #[test]
+    fn prefix_is_only_a_filter() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        let size = SAMPLE_THRESHOLD + 117;
+        let mut data = vec![8; size as usize];
+        let expected = blake3::hash(&data);
+        fs::write(p.join("a"), &data).unwrap();
+        fs::write(p.join("b"), &data).unwrap();
+        data[size as usize / 2] = 9;
+        fs::write(p.join("different-middle"), &data).unwrap();
+        data[0] = 7;
+        fs::write(p.join("different-prefix"), &data).unwrap();
+        let (groups, s) = run(vec![p.into()], Options::default());
+        assert_eq!(
+            (groups.len(), groups[0].files.len(), groups[0].digest),
+            (1, 2, expected)
+        );
+        assert_eq!(groups[0].files[0].path, p.join("a"));
+        assert_eq!(groups[0].files[1].path, p.join("b"));
+        assert_eq!((s.total, s.checked, s.errors, s.skipped), (4, 4, 0, 0));
+        assert_eq!(s.bytes, 4 * PREFIX as u64 + 3 * size);
+        assert_eq!((s.total_bytes, s.resolved_bytes), (4 * size, 4 * size));
+    }
+    #[test]
+    fn changed_between_passes_is_not_confirmed() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("candidate");
+        let data = vec![5; SAMPLE_THRESHOLD as usize];
+        fs::write(&path, &data).unwrap();
+        let stop = AtomicBool::new(false);
+        let (tx, _) = channel();
+        let start = Instant::now();
+        let comparison = Comparison {
+            stop: &stop,
+            tx: &tx,
+            start,
+            progress: Mutex::new((Stats::default(), start)),
+        };
+        let (old, _) = comparison
+            .read(&path, SAMPLE_THRESHOLD, ReadMode::Prefix)
+            .unwrap();
+        fs::rename(&path, d.path().join("old")).unwrap();
+        fs::write(&path, &data).unwrap();
+        assert!(
+            comparison
+                .read(&path, SAMPLE_THRESHOLD, ReadMode::Confirm(&old))
+                .is_none()
+        );
+        let stats = comparison.progress.into_inner().unwrap().0;
+        assert_eq!(
+            (
+                stats.checked,
+                stats.errors,
+                stats.bytes,
+                stats.resolved_bytes
+            ),
+            (1, 1, PREFIX as u64, SAMPLE_THRESHOLD)
+        );
+    }
+    #[test]
+    fn prefilter_names_before_opening() {
+        let d = fixture();
+        let _locked = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(d.path().join("第三份.txt"))
+            .unwrap();
+        let (groups, s) = run(
+            vec![d.path().into()],
+            Options {
+                same_name: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (
+                groups.len(),
+                groups[0].files.len(),
+                s.seen,
+                s.checked,
+                s.busy,
+                s.bytes
+            ),
+            (1, 2, 4, 2, 0, 8)
+        );
+    }
+    #[test]
+    fn incremental_marks_match_full_refresh() {
+        let d = fixture();
+        fs::write(d.path().join("other"), b"2345").unwrap();
+        let (groups, _) = run(vec![d.path().into()], Options::default());
+        let mut r = crate::Results::default();
+        for g in groups {
+            r.push(g);
+            assert_eq!(
+                r.categories().iter().map(|c| c.count).sum::<u64>(),
+                r.count as u64
+            );
+        }
+        assert_eq!(r.groups.len(), 2);
+        for g in 0..2 {
+            for i in 1..r.groups[g].files.len() {
+                assert!(r.toggle(g, i));
+            }
+            assert!(!r.toggle(g, 0));
+        }
+        assert_eq!((r.marked, r.marked_size, r.rows.len()), (3, 12, 7));
+        r.only_marked = true;
+        r.refresh();
+        while let Some(&crate::Row(g, Some(i))) = r.rows.get(1) {
+            assert!(r.toggle(g, i));
+            let before = (r.rows.clone(), r.marked, r.marked_size);
+            r.refresh();
+            assert!(before == (r.rows.clone(), r.marked, r.marked_size));
+        }
+        assert!(r.rows.is_empty());
+        assert_eq!((r.marked, r.marked_size), (0, 0));
     }
     #[test]
     fn independent_roots_and_marked_view() {

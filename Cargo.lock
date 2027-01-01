@@ -984,9 +984,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chrono",
+ "flume",
  "gpui",
  "gpui-dark-tools",
  "gpui_platform",
+ "rayon",
  "tempfile",
  "trash",
  "walkdir",

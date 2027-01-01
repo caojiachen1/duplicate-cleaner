@@ -7,8 +7,8 @@ use gpui_dark_tools as ui;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{atomic::Ordering::Relaxed, mpsc},
-    time::Duration,
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +26,7 @@ enum Dialog {
     Confirm,
     Notice,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Row(usize, Option<usize>);
 #[derive(Clone, Copy)]
 enum Cmd {
@@ -62,11 +62,13 @@ struct Results {
     extra: u64,
     marked: usize,
     marked_size: u64,
+    categories: std::cell::OnceCell<Vec<ui::Category>>,
     types: BTreeMap<String, (u64, u64)>,
     only_marked: bool,
 }
 impl Results {
     fn push(&mut self, g: Group) {
+        self.categories.take();
         self.count += g.files.len();
         self.extra += g.extra();
         for f in &g.files {
@@ -85,6 +87,44 @@ impl Results {
         self.rows
             .extend((0..g.files.len()).map(|i| Row(idx, Some(i))));
         self.groups.push(g);
+    }
+    fn categories(&self) -> &[ui::Category] {
+        self.categories.get_or_init(|| {
+            ui::ranked(
+                self.types
+                    .iter()
+                    .map(|(name, &(count, amount))| ui::Category {
+                        name: name.clone(),
+                        count,
+                        amount,
+                    })
+                    .collect(),
+            )
+        })
+    }
+    fn toggle(&mut self, g: usize, i: usize) -> bool {
+        if self.only_marked && !self.groups[g].files[i].marked {
+            return false;
+        }
+        if !self.groups[g].toggle(i) {
+            return false;
+        }
+        let file = &self.groups[g].files[i];
+        if file.marked {
+            self.marked += 1;
+            self.marked_size += file.size;
+        } else {
+            self.marked -= 1;
+            self.marked_size -= file.size;
+            if self.only_marked {
+                // Remove the header as well if the last visible file in this group disappears.
+                let index = self.rows.binary_search(&Row(g, Some(i))).unwrap();
+                let last = self.rows[index - 1].1.is_none()
+                    && self.rows.get(index + 1).is_none_or(|r| r.0 != g);
+                self.rows.drain(index - usize::from(last)..=index);
+            }
+        }
+        true
     }
     fn refresh(&mut self) {
         self.rows.clear();
@@ -231,19 +271,21 @@ impl Cleaner {
         let (roots, opt, stop) = (self.roots.clone(), self.options, self.cancel.clone());
         self.run(move |tx| engine::scan(roots, opt, stop, tx), cx);
     }
-    fn run(&self, job: impl FnOnce(mpsc::Sender<Event>) + Send + 'static, cx: &mut Context<Self>) {
-        let (tx, rx) = mpsc::channel();
+    fn run(&self, job: impl FnOnce(flume::Sender<Event>) + Send + 'static, cx: &mut Context<Self>) {
+        let (tx, rx) = flume::bounded(4096);
         std::thread::spawn(move || job(tx));
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(90))
-                    .await;
+                let mut next = rx
+                    .recv_async()
+                    .await
+                    .map_err(|_| flume::TryRecvError::Disconnected);
                 let again = this
                     .update(cx, |s, cx| {
                         cx.notify();
+                        let start = Instant::now();
                         loop {
-                            match rx.try_recv() {
+                            match next {
                                 Ok(Event::Progress(stats)) => s.stats = stats,
                                 Ok(Event::Found(g)) => s.results.push(g),
                                 Ok(Event::Processed(n)) => s.processed = n,
@@ -258,7 +300,7 @@ impl Cleaner {
                                     s.note.clear();
                                     s.reset_list();
                                     s.menu = None;
-                                    s.results.groups.sort_by(|a, b| {
+                                    s.results.groups.sort_unstable_by(|a, b| {
                                         b.extra()
                                             .cmp(&a.extra())
                                             .then_with(|| a.files[0].path.cmp(&b.files[0].path))
@@ -285,19 +327,29 @@ impl Cleaner {
                                     }
                                     return false;
                                 }
-                                Err(mpsc::TryRecvError::Empty) => return true,
-                                Err(_) => {
+                                Err(flume::TryRecvError::Empty) => return true,
+                                Err(flume::TryRecvError::Disconnected) => {
                                     s.reset();
                                     s.phase = Phase::Failed;
                                     s.stats.first_error = Some("后台任务中断，请重新扫描。".into());
                                     return false;
                                 }
                             }
+                            // Yield between bursts so input and painting can run during a large scan.
+                            if start.elapsed() >= Duration::from_millis(4) {
+                                return true;
+                            }
+                            next = rx.try_recv();
                         }
                     })
                     .unwrap_or(false);
                 if !again {
                     break;
+                }
+                if !rx.is_empty() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(4))
+                        .await;
                 }
             }
         })
@@ -412,14 +464,14 @@ impl Cleaner {
                 if matches!(cmd, Keep(_)) {
                     self.results.groups[g].keep(i);
                     self.results.only_marked = false;
-                } else if !self.results.groups[g].toggle(i) {
+                    self.results.refresh();
+                } else if !self.results.toggle(g, i) {
                     self.note = "每组至少保留一份。右键选择「只保留此文件」即可换一份。".into();
                     return;
                 }
                 if self.results.only_marked {
                     self.selected = None;
                 }
-                self.results.refresh();
             }
             Copy => {
                 if let Some(f) = self.current() {
@@ -482,9 +534,7 @@ impl Cleaner {
             "space" if self.selected.is_some() && !e.is_held => Toggle(self.selected.unwrap()),
             "up" | "down" | "home" | "end" => {
                 let rows = &self.results.rows;
-                let pos = self
-                    .selected
-                    .and_then(|r| rows.iter().position(|v| *v == r));
+                let pos = self.selected.and_then(|r| rows.binary_search(&r).ok());
                 let next = match k {
                     "up" => (0..pos.unwrap_or(rows.len()))
                         .rev()

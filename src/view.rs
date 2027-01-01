@@ -250,7 +250,7 @@ impl Cleaner {
         } else if self.phase == Phase::Ready {
             1.
         } else {
-            self.stats.bytes as f32 / self.stats.total_bytes.max(1) as f32
+            self.stats.resolved_bytes as f32 / self.stats.total_bytes.max(1) as f32
         }
     }
     fn stats_panel(&self, l: Layout) -> Div {
@@ -262,16 +262,7 @@ impl Cleaner {
         } else {
             format!("{seconds:.2} s")
         };
-        let cats = ui::ranked(
-            r.types
-                .iter()
-                .map(|(k, &(count, amount))| ui::Category {
-                    name: k.clone(),
-                    count,
-                    amount,
-                })
-                .collect(),
-        );
+        let cats = r.categories();
         let top = ui::panel()
             .flex_none()
             .p(px(l.pad))
@@ -325,7 +316,7 @@ impl Cleaner {
                     .child(ui::spacer())
                     .child(ui::caption("按总大小排序")),
             )
-            .child(ui::distribution(&cats))
+            .child(ui::distribution(cats))
             .when(cats.is_empty(), |d| d.child(ui::caption("暂无重复文件")))
             .child(
                 ui::col()
@@ -850,7 +841,7 @@ impl Render for Cleaner {
             self.report.clone()
         } else if self.phase == Phase::Scan && self.stats.enumerated {
             format!(
-                "已检查 {} / {} 个同大小文件    ·    已读取 {}",
+                "已检查 {} / {} 个候选文件    ·    已读取 {}",
                 num(self.stats.checked),
                 num(self.stats.total),
                 bytes(self.stats.bytes)
