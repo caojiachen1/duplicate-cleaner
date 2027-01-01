@@ -215,6 +215,13 @@ impl Cleaner {
                 Cmd::Marked,
                 "每组至少保留一份",
             ),
+            _ if self.stats.busy > 0 => (
+                "可读取的文件中没有重复项",
+                "部分文件正被占用，已跳过。关闭相关程序后可重新扫描。",
+                "重新扫描",
+                Cmd::Scan,
+                "点击底栏的跳过数量查看详情",
+            ),
             _ if self.options != Options::default() => (
                 "未发现重复文件",
                 "当前条件下没有匹配项。可以恢复默认条件，在相同位置重新扫描。",
@@ -756,9 +763,29 @@ impl Cleaner {
                         .gap(px(12.))
                         .when(!self.report.is_empty(), |d| d.child(self.report.clone()))
                         .child(format!(
-                            "扫描时跳过 {} 项，遇到 {} 个问题。系统文件、链接和离线文件会跳过。",
-                            self.stats.skipped, self.stats.errors
+                            "扫描跳过 {} 项，遇到 {} 个问题。",
+                            num(self.stats.skipped), num(self.stats.errors)
                         ))
+                        .when(self.stats.sidecars > 0, |d| {
+                            d.child(format!(
+                                "已排除 {} 个 SQLite 数据库辅助文件，避免清理正在使用的日志和共享内存。",
+                                num(self.stats.sidecars)
+                            ))
+                        })
+                        .when_some(self.stats.first_busy.clone(), |d, path| {
+                            d.child(format!(
+                                "{} 项正被其他程序占用，已跳过。关闭相关程序后可按 F5 重新扫描。",
+                                num(self.stats.busy)
+                            ))
+                            .child(ui::caption("首个占用项"))
+                            .child(path)
+                        })
+                        .when(self.stats.skipped > self.stats.sidecars + self.stats.busy, |d| {
+                            d.child(format!(
+                                "其他跳过项共 {} 项，包括系统文件、链接、离线文件或重复路径。",
+                                num(self.stats.skipped - self.stats.sidecars - self.stats.busy)
+                            ))
+                        })
                         .when_some(self.stats.first_error.clone(), |d, e| {
                             d.child(format!("首个问题  {e}"))
                         }),
@@ -855,6 +882,8 @@ impl Render for Cleaner {
                         "info",
                         if self.stats.skipped + self.stats.errors == 0 {
                             "处理详情  ›".to_owned()
+                        } else if self.stats.errors == 0 {
+                            format!("已跳过 {} 项  ›", num(self.stats.skipped))
                         } else {
                             format!(
                                 "扫描跳过 {}  ·  问题 {}  ›",

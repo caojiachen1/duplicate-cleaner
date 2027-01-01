@@ -13,6 +13,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
+use windows_sys::Win32::Foundation::{
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+};
 use windows_sys::Win32::Storage::FileSystem::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -133,6 +136,9 @@ pub struct Stats {
     pub total: usize,
     pub errors: usize,
     pub skipped: usize,
+    pub busy: usize,
+    pub first_busy: Option<String>,
+    pub sidecars: usize,
     pub elapsed: Duration,
     pub bytes: u64,
     pub total_bytes: u64,
@@ -140,6 +146,29 @@ pub struct Stats {
     pub enumerated: bool,
 }
 impl Stats {
+    // Only sharing and byte-range locks are normal skips. Keep access-denied and I/O errors visible.
+    fn skip_busy(&mut self, error: &io::Error, path: &Path) -> bool {
+        if !matches!(
+            error.raw_os_error().map(|n| n as u32),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)
+        ) {
+            return false;
+        }
+        self.skipped += 1;
+        self.busy += 1;
+        self.first_busy
+            .get_or_insert_with(|| path.display().to_string());
+        true
+    }
+    fn walk_error(&mut self, e: walkdir::Error) {
+        if let (Some(path), Some(error)) = (e.path(), e.io_error())
+            && e.depth() > 0
+            && self.skip_busy(error, path)
+        {
+            return;
+        }
+        self.failed(e.to_string());
+    }
     fn failed(&mut self, msg: String) {
         self.errors += 1;
         self.first_error.get_or_insert(msg);
@@ -159,6 +188,31 @@ pub enum Event {
 pub type Cancel = Arc<AtomicBool>;
 const UNSAFE_FLAGS: u32 =
     FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_OFFLINE;
+// SQLite adds these suffixes to the entire database filename, including its extension.
+// For extensionless or custom database names, require a matching base file.
+fn sqlite_sidecar(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some((base, suffix)) = name.rsplit_once('-') else {
+        return false;
+    };
+    if base.is_empty()
+        || !["shm", "wal", "journal"]
+            .iter()
+            .any(|s| suffix.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or_default();
+    ["db", "db3", "sqlite", "sqlite3", "s3db", "sl3"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+        || path.with_file_name(base).is_file()
+}
 fn blocked(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & UNSAFE_FLAGS != 0
 }
@@ -246,18 +300,23 @@ pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Even
             let entry = match result {
                 Ok(v) => v,
                 Err(e) => {
-                    stats.failed(e.to_string());
+                    stats.walk_error(e);
                     continue;
                 }
             };
             let path = entry.path();
+            if entry.file_type().is_file() && options.kind.matches(path) && sqlite_sidecar(path) {
+                stats.skipped += 1;
+                stats.sidecars += 1;
+                continue;
+            }
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
                     if entry.file_type().is_dir() {
                         walker.skip_current_dir();
                     }
-                    stats.failed(e.to_string());
+                    stats.walk_error(e);
                     continue;
                 }
             };
@@ -350,6 +409,7 @@ pub fn scan(roots: Vec<PathBuf>, options: Options, stop: Cancel, tx: Sender<Even
                 }
                 Ok(None) => stats.skipped += 1,
                 Err(_) if stop.load(Relaxed) => break 'sizes,
+                Err(e) if stats.skip_busy(&e, &path) => {}
                 Err(e) => stats.failed(format!("{}  {e}", path.display())),
             }
         }
@@ -551,6 +611,72 @@ mod tests {
                 assert!(results.groups[g].files[i].marked);
             }
         }
+    }
+    #[test]
+    fn skip_locked_database_files_before_hashing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        for name in [
+            "digikam4.db-shm",
+            "recognition.db-shm",
+            "similarity.db-shm",
+            "thumbnails-digikam.db-shm",
+            ".differ_cache.db-wal",
+            "library.SQLITE3-JOURNAL",
+            "mycache-wal",
+            "mycache",
+        ] {
+            fs::write(p.join(name), b"data").unwrap();
+        }
+        let _locked = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(p.join("digikam4.db-shm"))
+            .unwrap();
+        let (groups, s) = run(vec![p.into()], Options::default());
+        assert!(groups.is_empty());
+        assert_eq!(
+            (s.errors, s.skipped, s.sidecars, s.busy, s.seen, s.bytes),
+            (0, 7, 7, 0, 1, 0)
+        );
+        assert!(!sqlite_sidecar(&p.join("daily-journal")));
+        assert!(!sqlite_sidecar(&p.join("mycache-wal.txt")));
+    }
+    #[test]
+    fn locked_candidate_is_skipped_then_scanned_after_release() {
+        let d = fixture();
+        let p = d.path();
+        let locked = p.join("a.JPG");
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let (groups, s) = run(vec![p.into()], Options::default());
+        assert_eq!(
+            (s.errors, s.busy, s.skipped, groups[0].files.len()),
+            (0, 1, 1, 2)
+        );
+        assert_eq!(s.first_busy.as_deref(), locked.to_str());
+        assert!(s.first_error.is_none());
+        drop(lock);
+        let (groups, s) = run(vec![p.into()], Options::default());
+        assert_eq!(
+            (s.errors, s.busy, s.skipped, groups[0].files.len()),
+            (0, 0, 0, 3)
+        );
+    }
+    #[test]
+    fn access_errors_are_not_treated_as_locks() {
+        let mut s = Stats::default();
+        let p = Path::new("sample");
+        for code in [5, 2, 23] {
+            assert!(!s.skip_busy(&io::Error::from_raw_os_error(code), p));
+        }
+        for code in [32, 33, 1224] {
+            assert!(s.skip_busy(&io::Error::from_raw_os_error(code), p));
+        }
+        assert_eq!((s.skipped, s.busy), (3, 3));
     }
     #[test]
     fn hardlinks_are_skipped() {
